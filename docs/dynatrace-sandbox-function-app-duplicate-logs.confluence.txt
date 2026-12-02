@@ -1,0 +1,189 @@
+{info:title=Page summary}
+*Status:* {status:colour=Green|title=Resolved} *Environment:* Sandbox Azure Function Apps *Tenant:* vwt21794 *Change:* Dynatrace OpenPipeline (Logs) - new drop pipeline and dynamic route *Active since:* 2 Dec 2026, 13:47 UTC
+{info}
+
+{toc:maxLevel=2}
+
+----
+
+h1. 1. Summary
+
+Sandbox Azure Function App logs were arriving in Dynatrace *twice*: once through *OpenTelemetry (OTel)* from inside the app, and once through *Azure diagnostics (Event Hub)* from outside the app.
+
+We kept the OTel copy (clean, linked to traces) and added an OpenPipeline dynamic route that drops the Azure console copy ({{Host.Function.Console}}) for *sandbox function apps only*. Azure host/platform logs (for example Service Bus errors) are still ingested, because they only exist in the Azure path.
+
+{tip:title=Outcome}
+Duplicate console logs stopped at *13:46:56 UTC* on 2 Dec 2026. OTel logs and host/platform logs continue to arrive. fbuat, dev and prod are not affected.
+{tip}
+
+h1. 2. Problem
+
+The same application log line appeared twice in Dynatrace, for example:
+
+{code:title=Example log line|language=none}
+[LeaderElection:DbWatcher] Lease renewed successfully
+{code}
+
+||Copy||Ingest source ({{dt.openpipeline.source}})||How it looks in Dynatrace||
+|OTel|{{/api/v2/otlp/v1/logs}}|Clean log with {{service.name}}, {{deployment.environment}} (e.g. {{sandbox-jamba-fcn}}) and trace ID|
+|Azure diagnostics|{{da-azure-eventhub}}|Raw Azure JSON, {{log.source = FunctionAppLogs}}, category {{Host.Function.Console}}|
+
+h1. 3. Root cause
+
+{{gx-package-logger}} (our shared logger with the Dynatrace OTel bootstrap) writes every log line to *two places*.
+
+h3. Path 1 - OTel (inside the app) - the path we keep
+# The logger sends the line to the OTLP endpoint.
+# It goes to the Dynatrace OTLP logs API ({{/api/v2/otlp/v1/logs}}).
+# It is stored with {{service.name}}, {{deployment.environment}} and the trace ID.
+
+Enabled by the function app settings in *gx-shared-env* (e.g. {{functionapp/dp-sandbox-cu-fa-mark-sndbx-jamba-primary.json}}): {{OTEL_EXPORTER_OTLP_ENDPOINT}}, {{OTEL_EXPORTER_OTLP_HEADERS}}, {{OTEL_SERVICE_NAME}}, {{OTEL_RESOURCE_ATTRIBUTES}}.
+
+h3. Path 2 - Azure diagnostics (outside the app) - older path set up by SRE
+# The logger also writes the same line to console output.
+# The Azure Functions host captures it as {{FunctionAppLogs}} (category {{Host.Function.Console}}).
+# The diagnostic setting sends it to Event Hub.
+# The Dynatrace Azure integration picks it up ({{da-azure-eventhub}}).
+# It is stored a second time as a raw Azure JSON log.
+
+{note:title=Why it was duplicated}
+The logger writes each line to the console *and* sends it via OTel. Azure picks up the console copy, so Dynatrace receives both.
+{note}
+
+h1. 4. Investigation evidence
+
+Azure console lines were matched against OTel logs on *message text + logger millisecond timestamp* (1-hour window, before the fix):
+
+||Function app||Azure console lines||Same line also in OTel||Overlap||
+|{{mark-sndbx-jamba}}|109|70|64%|
+|{{mark-sndbx-cin}}|104|72|69%|
+|{{mark-sndbx-moes}}|97|64|66%|
+|{{mark-sndbx-aa}}|79|46|58%|
+|{{mark-sndbx-car}}|75|46|61%|
+|{{mark-sndbx-lotz}}|24|23|96%|
+|{{mark-snd-mca}}|12|11|92%|
+
+Overlap is a lower bound (strict timestamp matching).
+
+*Additional findings*
+* No duplication *within* a single route: each record arrived once, via one Event Hub namespace. The duplication is OTel vs Azure.
+* Host/platform log categories (e.g. {{ServiceBusListener}}) are written by the Functions host, *not* by our logger, so they exist *only* in the Azure path and must be kept.
+
+h3. OTel rollout status at the time of the fix (sandbox)
+
+||App type||Sending OTel||Not yet on new package||
+|mark ({{marketing}})|aa, car, cin, jamba, moes, lotz, mca|none|
+|menu ({{menu-worker}})|moes, mca|aa, car, cin, jamba, lotz|
+|work ({{gx-worker}})|mca|aa, ca, cin, jamba, moes, lotz|
+|other|none|{{subs-snd-mca}}, {{dp-sandbox-cu-fa-1-primary}}|
+
+h1. 5. Resolution - what was changed in Dynatrace
+
+{panel:title=Location in Dynatrace|borderStyle=solid|borderColor=#4C9AFF|titleBGColor=#DEEBFF}
+*Settings → Process and contextualize → OpenPipeline → Logs*
+The built-in default pipeline ({{logs:default}}) cannot be edited, so a dedicated drop pipeline and a dynamic route were created.
+{panel}
+
+h3. 5.1 Pipeline (Pipelines tab)
+
+||Setting||Value||
+|Name|{{Sandbox FA - drop console duplicates}}|
+|Stage|Processing|
+|Processor|*Drop record*|
+|Processor matching condition|{{true}} (the route below already limits what reaches this pipeline)|
+
+h3. 5.2 Dynamic route (Dynamic routing tab)
+
+||Setting||Value||
+|Name|{{Sandbox FA console duplicates}}|
+|Target pipeline|{{Sandbox FA - drop console duplicates}}|
+|Position|03 of 04 - above {{Default route}} (routes are evaluated top-down, first match wins)|
+|Status|Enabled|
+
+*Matching condition*
+{code:title=Dynamic route matching condition|language=sql|linenumbers=true}
+dt.openpipeline.source == "da-azure-eventhub"
+and log.source == "FunctionAppLogs"
+and matchesPhrase(content, "Host.Function.Console")
+and (matchesValue(azure.resource.name, "*sndbx*") or matchesValue(azure.resource.name, "*-snd-*") or matchesValue(azure.resource.name, "dp-sandbox-*"))
+{code}
+
+{warning:title=contains() is not supported}
+OpenPipeline matching conditions reject {{contains()}} with the error _"Invalid matching condition. The function contains() isn't enabled."_ Use {{matchesPhrase()}} or {{matchesValue()}} with wildcards instead.
+{warning}
+
+h3. What the route drops and keeps
+
+||Log type||Action||
+|Sandbox function app console output ({{Host.Function.Console}}) via Azure Event Hub|(x) Dropped|
+|Sandbox function app OTel logs ({{/api/v2/otlp/v1/logs}})|(/) Kept|
+|Sandbox function app host/platform logs (Service Bus, startup, runtime errors)|(/) Kept|
+|fbuat, dev, prod and all other environments|(/) Not affected|
+
+h1. 6. Validation
+
+Checked about 20 minutes after the route was saved:
+
+||Check||Result||
+|Sandbox console copies ({{da-azure-eventhub}}, {{Host.Function.Console}})|(/) Stopped - last record 13:46:56 UTC|
+|Sandbox host/platform logs|(/) Still arriving (~61k in 20 min)|
+|Sandbox OTel logs|(/) Still arriving (~3,170 per 10 min, unchanged)|
+|Other environments|(/) Unchanged|
+
+{info}
+The route shows *0% distribution* on the Dynamic routing page. This is expected: it matches a few hundred records per hour out of millions, which rounds to 0%.
+{info}
+
+h1. 7. Known impact and caveats
+
+{warning:title=Apps not yet on the new gx-package-logger}
+Function apps that do not send OTel yet lose their *console* logs in Dynatrace until they are deployed with OTel enabled (about 118 lines/hour at the time of the change). Their host/platform logs are still ingested.
+{warning}
+
+* Dropped records are *not recoverable*. Logs stored before the change are unaffected.
+* Azure portal / Log Stream is unaffected - this change only affects what Dynatrace stores.
+
+h1. 8. Rollback
+
+# Go to *Settings → Process and contextualize → OpenPipeline → Logs → Dynamic routing*.
+# Toggle off (or delete) the route {{Sandbox FA console duplicates}}.
+# Console logs flow into the default pipeline again within a few minutes.
+
+h1. 9. Follow-ups
+
+||#||Item||Owner||Status||
+|1|Deploy the latest {{gx-package-logger}} (OTel) to the remaining sandbox function apps (menu, work, subs, fa-1)|Dev|In progress|
+|2|Long term: in {{gx-package-logger}}, stop writing info logs to console when the OTel exporter is active (or add an {{"otel":true}} marker), so no per-environment Dynatrace rule is needed|Dev|Open|
+|3|Before rolling OTel to fbuat/prod, decide whether to extend the route to those environments|SRE|Open|
+|4|Fix the Moes menu function Service Bus trigger: queue {{webhook}} requires sessions - set {{isSessionsEnabled: true}} (~300k error logs/hour from {{dp-sandbox-cu-fa-menu-sndbx-moes-primary}} since ~30 Nov)|Dev|Open|
+|5|Reduce the noisy {{[LeaderElection:DbWatcher] Another instance is the leader, waiting...}} log (~3,200/hour per brand via OTel) to debug level|Dev|Open|
+
+h1. 10. Useful DQL queries
+
+{expand:title=Confirm console copies are dropped (should return no sandbox apps)}
+{code:language=sql}
+fetch logs, from: now()-15m
+| filter dt.openpipeline.source == "da-azure-eventhub" and log.source == "FunctionAppLogs"
+| filter matchesPhrase(content, "Host.Function.Console")
+| summarize n = count(), last = max(timestamp), by:{azure.resource.name}
+{code}
+{expand}
+
+{expand:title=OTel rollout tracker - which sandbox function apps send OTel}
+{code:language=sql}
+fetch logs, from: now()-1h
+| filter dt.openpipeline.source == "/api/v2/otlp/v1/logs" and matchesValue(deployment.environment, "sandbox-*-fcn")
+| summarize otel_logs = count(), by:{deployment.environment, service.name}
+| sort deployment.environment, service.name
+{code}
+{expand}
+
+{expand:title=Sandbox function app log volume by type}
+{code:language=sql}
+fetch logs, from: now()-1h
+| filter dt.openpipeline.source == "da-azure-eventhub" and log.source == "FunctionAppLogs"
+| filter matchesValue(azure.resource.name, "*sndbx*") or matchesValue(azure.resource.name, "*-snd-*") or matchesValue(azure.resource.name, "dp-sandbox-*")
+| fieldsAdd console = matchesPhrase(content, "Host.Function.Console")
+| summarize n = count(), by:{azure.resource.name, console}
+{code}
+{expand}
