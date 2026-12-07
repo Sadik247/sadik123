@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light only">
-<title>Sandbox Function App Duplicate Logs</title>
+<title>Sandbox Duplicate Logs and Traces</title>
 <style>
   :root { color-scheme: light only; }
   html, body { background: #ffffff !important; color: #172B4D !important; }
@@ -33,16 +33,24 @@
 </head>
 <body>
 
-<h1>Sandbox Function App Duplicate Logs in Dynatrace – Root Cause and Resolution</h1>
+<h1>Sandbox Duplicate Logs and Traces in Dynatrace – Root Cause and Resolution</h1>
 
 <table>
   <tr><th style="width:200px">Status</th><td><span class="status">Resolved</span></td></tr>
-  <tr><th>Environment</th><td>Sandbox (Azure Function Apps)</td></tr>
+  <tr><th>Environment</th><td>Sandbox – Azure Function Apps (logs) and AKS services in all 14 sandbox clusters (traces)</td></tr>
   <tr><th>Dynatrace tenant</th><td>vwt21794</td></tr>
-  <tr><th>Change</th><td>Dynatrace OpenPipeline (Logs) – new drop pipeline and dynamic route</td></tr>
-  <tr><th>Scope</th><td>Sandbox function apps only (fbuat / dev / prod unchanged)</td></tr>
-  <tr><th>Active since</th><td>2 Dec 2026, 13:47 UTC</td></tr>
+  <tr><th>Changes</th><td>Dynatrace OpenPipeline – one drop pipeline + dynamic route for <strong>Logs</strong>, one for <strong>Spans</strong></td></tr>
+  <tr><th>Scope</th><td>Sandbox only (fbuat / dev / prod unchanged)</td></tr>
+  <tr><th>Active since</th><td>Logs: 2 Dec 2026, 13:47 UTC<br>Traces: 7 Dec 2026, 15:25 UTC</td></tr>
 </table>
+
+<table>
+  <tr><th>Part</th><th>Problem</th><th>Fix</th></tr>
+  <tr><td>Part 1 (sections 1–10)</td><td>Function app logs stored twice (OTel + Azure Event Hub)</td><td>Drop the Azure console copy (OpenPipeline → Logs)</td></tr>
+  <tr><td>Part 2 (sections 11–17)</td><td>AKS service traces stored twice (OTel + OneAgent)</td><td>Drop the OneAgent copy (OpenPipeline → Spans)</td></tr>
+</table>
+
+<h2 style="border-bottom:none;margin-top:24px">Part 1 – Duplicate function app logs</h2>
 
 <h2>1. Summary</h2>
 <p>Sandbox Azure Function App logs were arriving in Dynatrace <strong>twice</strong>: once through <strong>OpenTelemetry (OTel)</strong> from inside the app, and once through <strong>Azure diagnostics (Event Hub)</strong> from outside the app.</p>
@@ -215,6 +223,160 @@ and (matchesValue(azure.resource.name, "*sndbx*") or matchesValue(azure.resource
 | filter matchesValue(azure.resource.name, "*sndbx*") or matchesValue(azure.resource.name, "*-snd-*") or matchesValue(azure.resource.name, "dp-sandbox-*")
 | fieldsAdd console = matchesPhrase(content, "Host.Function.Console")
 | summarize n = count(), by:{azure.resource.name, console}</code></pre>
+
+<h2 style="border-bottom:none;margin-top:40px">Part 2 – Duplicate AKS service traces</h2>
+
+<h2>11. Summary</h2>
+<p>Sandbox AKS services (all 7 brands, 14 clusters) were sending every request trace to Dynatrace <strong>twice</strong>: once from <strong>OneAgent</strong> (which instruments the Node.js process) and once from the <strong>OpenTelemetry SDK</strong> in <code>gx-package-logger</code> (exported over OTLP). The two copies had <strong>different trace IDs</strong>, so Dynatrace showed them as two separate traces.</p>
+<p>We kept the OTel copy (it matches the trace IDs in our app logs) and added an OpenPipeline <strong>Spans</strong> route that drops the OneAgent copy for the sandbox clusters only.</p>
+<div class="panel tip">
+  <div class="panel-title">Outcome</div>
+  The last sandbox OneAgent span arrived at <strong>15:24:41 UTC</strong> on 7 Dec 2026. After the change, <strong>0 of 683</strong> sampled requests were duplicated (before: 1,437 of 1,665, 86%). Sandbox trace ingest is now about half of what it was. fbuat, dev and prod are not affected.
+</div>
+
+<h2>12. Problem and root cause</h2>
+<p>Example – the same <code>GET /health</code> request on <code>ca-sandbox-v1-gx-api-order</code>, stored twice:</p>
+<table>
+  <tr><th>Start time</th><th>Duration</th><th>Source (<code>dt.openpipeline.source</code>)</th><th>Trace ID</th></tr>
+  <tr><td>12:09:09.487</td><td>6.4 ms</td><td><code>oneagent</code></td><td><code>6d5afdb7…af98</code></td></tr>
+  <tr><td>12:09:09.486</td><td>7.0 ms</td><td><code>/api/v2/otlp/v1/traces</code> (<code>instrumentation-http</code>)</td><td><code>f4ebbf0c…ed46</code></td></tr>
+</table>
+<div class="panel note">
+  <div class="panel-title">Why it was duplicated</div>
+  OneAgent instruments the Node.js process directly. The OTel SDK enabled by the <code>OTEL_*</code> settings in <code>gx-package-logger</code> also instruments the same process and exports its own traces. The two do not share trace context, so each request is recorded twice with different trace IDs.
+</div>
+
+<h2>13. Investigation evidence</h2>
+<ul>
+  <li>No span appeared twice with the same span ID, and no trace mixed both sources – so the duplication is not visible by ID. It was found by matching server spans on <strong>pod + start time (1-second slot)</strong>.</li>
+  <li>86% of request slots (1,437 of 1,665, 15-minute sample) had a span from both sources.</li>
+  <li>Volumes were almost equal: about 105k OneAgent spans vs 117k OTel spans per 30 minutes.</li>
+</ul>
+
+<h3>Workloads by trace source at the time of the fix (last 1 hour, 344 workloads)</h3>
+<table>
+  <tr><th>Cluster</th><th>Both (duplicated)</th><th>OneAgent only</th><th>OTel only</th></tr>
+  <tr><td>dp-sandbox-cu-aks-1-primary (Moes)</td><td>23</td><td>0</td><td>0</td></tr>
+  <tr><td>dp-sandbox-eu-aks-1-secondary (Moes)</td><td>15</td><td>2</td><td>8</td></tr>
+  <tr><td>dp-sandbox-cu-aks-2-primary (Jamba)</td><td>23</td><td>2</td><td>0</td></tr>
+  <tr><td>dp-sandbox-eu-aks-2-secondary (Jamba)</td><td>23</td><td>2</td><td>0</td></tr>
+  <tr><td>dp-sandbox-cu-aks-5-primary (AA)</td><td>23</td><td>1</td><td>0</td></tr>
+  <tr><td>dp-sandbox-eu-aks-5-secondary (AA)</td><td>22</td><td>1</td><td>0</td></tr>
+  <tr><td>dp-sandbox-cu-aks-6-primary (Cinnabon)</td><td>23</td><td>0</td><td>0</td></tr>
+  <tr><td>dp-sandbox-eu-aks-6-secondary (Cinnabon)</td><td>23</td><td>2</td><td>0</td></tr>
+  <tr><td>dp-sandbox-cu-aks-7-primary (CA)</td><td>24</td><td>2</td><td>0</td></tr>
+  <tr><td>dp-sandbox-eu-aks-7-secondary (CA)</td><td>24</td><td>3</td><td>0</td></tr>
+  <tr><td>dp-snd-lotz-cu-aks-1-primary (Lotz)</td><td>22</td><td>0</td><td>1</td></tr>
+  <tr><td>dp-snd-lotz-eu-aks-1-secondary (Lotz)</td><td>22</td><td>0</td><td>2</td></tr>
+  <tr><td>dp-snd-mca-cu-aks-1-primary (MCA)</td><td>25</td><td>0</td><td>0</td></tr>
+  <tr><td>dp-snd-mca-eu-aks-1-secondary (MCA)</td><td>25</td><td>1</td><td>0</td></tr>
+  <tr><th>Total</th><th>317</th><th>16</th><th>11</th></tr>
+</table>
+<p>328 of 344 workloads (95%) were already sending OTel traces. The 16 "OneAgent only" workloads are not yet on the new <code>gx-package-logger</code>.</p>
+
+<h2>14. Resolution – what was changed in Dynatrace</h2>
+<div class="panel info">
+  <div class="panel-title">Location in Dynatrace</div>
+  <strong>Settings → Process and contextualize → OpenPipeline → Spans</strong>
+</div>
+
+<h3>14.1 Pipeline (Pipelines tab)</h3>
+<table>
+  <tr><th style="width:240px">Setting</th><th>Value</th></tr>
+  <tr><td>Name</td><td><code>Sandbox - drop OneAgent duplicate spans</code></td></tr>
+  <tr><td>Stage</td><td>Processing</td></tr>
+  <tr><td>Processor</td><td><strong>Drop record</strong></td></tr>
+  <tr><td>Processor matching condition</td><td><code>true</code> (the route below already limits what reaches this pipeline)</td></tr>
+</table>
+
+<h3>14.2 Dynamic route (Dynamic routing tab)</h3>
+<table>
+  <tr><th style="width:240px">Setting</th><th>Value</th></tr>
+  <tr><td>Name</td><td><code>Sandbox OneAgent duplicate spans</code></td></tr>
+  <tr><td>Target pipeline</td><td><code>Sandbox - drop OneAgent duplicate spans</code></td></tr>
+  <tr><td>Position</td><td><strong>01 – top of the list</strong>, above the existing <code>FB_Spans</code> route</td></tr>
+  <tr><td>Status</td><td>Enabled</td></tr>
+</table>
+<p><strong>Matching condition</strong></p>
+<pre><code>dt.openpipeline.source == "oneagent"
+and k8s.namespace.name == "sandbox"
+and (matchesValue(k8s.cluster.name, "dp-sandbox-*") or matchesValue(k8s.cluster.name, "dp-snd-*"))</code></pre>
+<div class="panel warning">
+  <div class="panel-title">Route order matters</div>
+  The route was first created below the existing route to the <code>FB_Spans</code> pipeline (<code>pipeline_FB_Spans_3082</code>), which matches almost all spans. Routes are evaluated top-down and the first match wins, so nothing reached the new route. It only took effect after it was moved to <strong>position 01</strong>. Keep it at the top.
+</div>
+
+<h3>What the route drops and keeps</h3>
+<table>
+  <tr><th>Trace type</th><th style="width:180px">Action</th></tr>
+  <tr><td>Sandbox OneAgent spans (<code>dt.openpipeline.source == "oneagent"</code>)</td><td class="drop">✖ Dropped</td></tr>
+  <tr><td>Sandbox OTel spans from gx-package-logger (<code>/api/v2/otlp/v1/traces</code>)</td><td class="ok">✔ Kept</td></tr>
+  <tr><td>OneAgent host, process and Kubernetes metrics</td><td class="ok">✔ Not affected (only spans are dropped)</td></tr>
+  <tr><td>fbuat, dev, prod and all other environments</td><td class="ok">✔ Not affected</td></tr>
+</table>
+<p>No pod restart or redeploy is needed: the drop happens at ingest in Dynatrace.</p>
+
+<h2>15. Validation</h2>
+<table>
+  <tr><th>Check</th><th>Before</th><th>After (15:25–15:28 UTC)</th></tr>
+  <tr><td>Requests captured twice (pod + same second)</td><td>1,437 of 1,665 (86%)</td><td class="ok">✔ 0 of 683</td></tr>
+  <tr><td>Requests with a OneAgent trace</td><td>2,629</td><td class="ok">✔ 0</td></tr>
+  <tr><td>Requests with an OTel trace</td><td>3,003</td><td class="ok">✔ 683 (still arriving)</td></tr>
+  <tr><td>Last sandbox OneAgent span</td><td>–</td><td class="ok">✔ 15:24:41 UTC</td></tr>
+  <tr><td>Non-sandbox OneAgent spans</td><td>arriving</td><td class="ok">✔ still arriving</td></tr>
+</table>
+
+<h2>16. Known impact, caveats and rollback</h2>
+<div class="panel warning">
+  <div class="panel-title">16 services have no traces until they get the new gx-package-logger</div>
+  These workloads only had OneAgent traces, so the route leaves them with none:
+  <ul>
+    <li><strong>menu-listener</strong> – Jamba (CU, EU), AA (CU, EU), Cinnabon (EU), CA (EU), Moes (EU)</li>
+    <li><strong>menu-adapter</strong> – Jamba v2 (CU, EU), Cinnabon v3 (EU), MCA v3 (EU)</li>
+    <li><strong>CA media-listener and notification-listener</strong> – CU and EU</li>
+    <li><strong>Moes <code>sandbox-v1-gx-api-rewards</code></strong> – EU</li>
+  </ul>
+  Their logs, metrics and Kubernetes monitoring are not affected. Tracing comes back as soon as each one is deployed with the new package – no rule change needed.
+</div>
+<ul>
+  <li>Dropped spans are <strong>not recoverable</strong>.</li>
+  <li>OneAgent still runs and instruments the pods; the copy is only dropped at ingest.</li>
+  <li><strong>Rollback:</strong> OpenPipeline → Spans → Dynamic routing → toggle off the route <code>Sandbox OneAgent duplicate spans</code>. OneAgent spans flow to <code>FB_Spans</code> again within minutes.</li>
+</ul>
+
+<h3>Follow-ups</h3>
+<table>
+  <tr><th style="width:30px">#</th><th>Item</th><th style="width:70px">Owner</th><th style="width:100px">Status</th></tr>
+  <tr><td>1</td><td>Deploy the new <code>gx-package-logger</code> to the 16 services listed above</td><td>Dev</td><td>In progress</td></tr>
+  <tr><td>2</td><td>Check why OneAgent does not trace 8 Moes EU workloads (<code>dp-sandbox-eu-aks-1-secondary</code>) that are traced in Moes CU</td><td>SRE</td><td>Open</td></tr>
+  <tr><td>3</td><td>Before rolling OTel to fbuat/prod, decide whether to add the same Spans route there</td><td>SRE</td><td>Open</td></tr>
+</table>
+
+<h2>17. Useful DQL queries (traces)</h2>
+<h3>Rollout tracker – sandbox workloads with no OTel traces yet</h3>
+<pre><code>fetch spans, from: now()-1h
+| filter k8s.namespace.name == "sandbox"
+| summarize oa = countIf(dt.openpipeline.source == "oneagent"), otlp = countIf(dt.openpipeline.source != "oneagent"), by:{k8s.cluster.name, k8s.workload.name}
+| filter otlp == 0
+| fields k8s.cluster.name, k8s.workload.name, oneagent_spans = oa
+| sort k8s.cluster.name, k8s.workload.name</code></pre>
+<p>With the route active, OneAgent spans are dropped, so this query only lists workloads seen before the change. After a deploy, check a single service instead:</p>
+<pre><code>fetch spans, from: now()-15m
+| filter k8s.namespace.name == "sandbox" and k8s.workload.name == "&lt;workload-name&gt;"
+| summarize spans = count(), by:{dt.openpipeline.source}</code></pre>
+
+<h3>Duplicate check (should return both ≈ 0)</h3>
+<pre><code>fetch spans, from: now()-15m
+| filter k8s.namespace.name == "sandbox" and span.kind == "server"
+| fieldsAdd src = if(dt.openpipeline.source == "oneagent", "oneagent", else: "otlp")
+| summarize oa = countIf(src == "oneagent"), otlp = countIf(src == "otlp"), by:{k8s.pod.name, t = bin(start_time, 1s)}
+| summarize slots = count(), both = countIf(oa > 0 and otlp > 0)</code></pre>
+
+<h3>Confirm sandbox OneAgent spans are dropped</h3>
+<pre><code>fetch spans, from: now()-10m
+| filter dt.openpipeline.source == "oneagent"
+| fieldsAdd sandbox = k8s.namespace.name == "sandbox" and (matchesValue(k8s.cluster.name, "dp-sandbox-*") or matchesValue(k8s.cluster.name, "dp-snd-*"))
+| summarize last_span = max(start_time), n = count(), by:{sandbox}</code></pre>
 
 </body>
 </html>
